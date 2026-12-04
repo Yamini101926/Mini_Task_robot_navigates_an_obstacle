@@ -1,0 +1,387 @@
+"""Lab 6 Mini Task: robot navigates an obstacle."""
+import math, random, tkinter as tk
+from tkinter import ttk
+
+# ---------------------------------------------------------------------------
+# Constants (all distances in cm unless stated)
+# ---------------------------------------------------------------------------
+W, S = 200, 2.5                          # world size (cm), pixels per cm
+R, SAFE, STEP, DT = 6, 25, 2.5, 0.1      # robot radius, safe distance, cm/step, s/step
+# Start point, goal point, time limit per attempt (seconds), attempts allowed per course
+START, GOAL, LIMIT, TRIES = (15, 15), (180, 180), 90.0, 3
+# Directions (degrees, relative to the current heading) checked when blocked.
+# Small turns first; + is left, - is right.
+ANGLES = (20, -20, 40, -40, 60, -60, 90, -90, 120, -120, 150, -150)
+dist = math.hypot                        # shorthand: straight-line distance sqrt(dx^2 + dy^2)
+
+# Courses: (obstacles as (x, y, radius), waypoints)
+# Waypoints are intermediate targets that guide the robot through the course.
+COURSES = {
+    "1. Slalom": ([(60, 35, 14), (100, 80, 14), (55, 125, 14), (110, 165, 14)],
+                  [(50, 70), (105, 120), (80, 170)]),
+    "2. Wall with a gap": ([(15, 100, 15), (43, 100, 15), (71, 100, 15),
+                            (149, 100, 15), (177, 100, 15)], [(110, 70), (110, 130)]),
+    "3. Zigzag": ([(50, 60, 16), (90, 60, 16), (130, 60, 16),
+                   (70, 120, 16), (110, 120, 16), (150, 120, 16)],
+                  [(30, 90), (90, 90), (170, 90), (50, 150)]),
+    "4. Random (bonus)": None}           # None = generate a new random course each time it is selected
+
+
+def random_course():
+    """Build a random course of up to 6 obstacles (no waypoints)."""
+    obs = []
+    for _ in range(500):                 # at most 500 attempts, so it cannot loop forever
+        if len(obs) == 6:
+            break
+        r = random.uniform(10, 16)
+        x, y = random.uniform(r, W - r), random.uniform(r, W - r)
+        # Reject obstacles too close to the start, the goal or another obstacle
+        if (dist(x - START[0], y - START[1]) < r + 30 or dist(x - GOAL[0], y - GOAL[1]) < r + 30
+                or any(dist(x - a, y - b) < r + c + 18 for a, b, c in obs)):
+            continue
+        obs.append((x, y, r))
+    return obs, []
+
+
+def bearing(x1, y1, x2, y2):                 # direction from point 1 to point 2
+    # atan2 gives -180..180 degrees; "% 360" converts it to 0..360
+    return math.degrees(math.atan2(y2 - y1, x2 - x1)) % 360
+
+
+def diff(target, cur):                       # shortest turn, -180 to 180
+    # Example: from 350 to 10 degrees the shortest turn is +20, not -340.
+    return (target - cur + 180) % 360 - 180
+
+
+class Sim:
+    """The simulated world and robot. It runs the sense -> decide -> act loop
+    and keeps score. It contains no drawing code."""
+    noise, use_wp = 1.0, True            # sensor noise (cm); whether to follow waypoints
+
+    def __init__(self):
+        self.load(COURSES["1. Slalom"])
+
+    def load(self, course):
+        """Load a course (obstacles, waypoints) and work out the ideal completion time."""
+        self.obs, self.wps = [tuple(map(float, o)) for o in course[0]], list(course[1])
+        pts = [START] + self.wps + [GOAL]
+        # Ideal time = straight-line path length through all waypoints divided by
+        # the robot's speed (STEP / DT cm per second). Used for the time score.
+        self.ideal = sum(dist(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:])) / (STEP / DT)
+        self.reset()
+
+    def reset(self):
+        """Put the robot on the start point facing the goal and clear all counters."""
+        self.x, self.y = START
+        self.heading = bearing(*START, *GOAL)
+        self.trail, self.scan = [START], []              # path history, headings scanned this step
+        self.detour = self.wp = self.ticks = self.hits = 0   # dodge counter, waypoint index, steps, collisions
+        self.touching = self.done = self.reached = False     # touching an obstacle? attempt over? goal reached?
+        self.status, self.ahead = "Ready", W             # status text, last distance reading ahead
+
+    @property
+    def time(self):
+        """Elapsed simulated time in seconds (steps x seconds per step)."""
+        return self.ticks * DT
+
+    # ---- obstacle detection: simulated distance sensor ----
+    def ray(self, ox, oy, h):
+        """Cast one ray from (ox, oy) in direction h (degrees) and return the
+        distance to the nearest wall or obstacle, like an ultrasonic/laser sensor."""
+        rad = math.radians(h)
+        ux, uy = math.cos(rad), math.sin(rad)    # unit vector along the ray
+        if not (0 <= ox <= W and 0 <= oy <= W):  # origin is outside the arena
+            return 0.0
+        # Distance to the arena walls: for each axis, how far until the ray reaches
+        # x=W / y=W (moving positive) or x=0 / y=0 (moving negative); take the smallest.
+        best = min([W] + [(W - o) / u for o, u in ((ox, ux), (oy, uy)) if u > 1e-9]
+                   + [-o / u for o, u in ((ox, ux), (oy, uy)) if u < -1e-9])
+        # Ray-circle intersection for every obstacle
+        for cx0, cy0, r in self.obs:
+            cx, cy = cx0 - ox, cy0 - oy          # vector from ray origin to circle centre
+            t = cx * ux + cy * uy                # distance along the ray to the point closest to the centre
+            d2 = cx * cx + cy * cy - t * t       # squared perpendicular distance from centre to ray
+            if d2 > r * r:                       # ray misses this circle
+                continue
+            if cx * cx + cy * cy <= r * r:       # origin is already inside the circle
+                return 0.0
+            # Entry point of the ray into the circle; keep it if it is the nearest so far
+            if 0 <= t - math.sqrt(r * r - d2) < best:
+                best = t - math.sqrt(r * r - d2)
+        return best
+
+    def sense(self, h, n=3):                 # centre + both edges, averaged, smallest wins
+        """Simulated sensor reading in direction h. Three rays are cast (robot
+        centre and both sides, so the full robot width is checked). Each ray is
+        measured n times with random noise and averaged; the shortest result wins."""
+        rad = math.radians(h)
+        lx, ly = -math.sin(rad), math.cos(rad)   # unit vector pointing to the robot's left
+        return min(sum(max(0.0, self.ray(self.x + o * lx, self.y + o * ly, h)
+                           + random.uniform(-self.noise, self.noise)) for _ in range(n)) / n
+                   for o in (0, R + 2, -(R + 2)))    # offsets: centre, left edge, right edge
+
+    # ---- path planning ----
+    def target(self):
+        """Current target: the next waypoint if waypoints are enabled and any remain, else the goal."""
+        return self.wps[self.wp] if self.use_wp and self.wp < len(self.wps) else GOAL
+
+    def clear_heading(self, tx, ty):         # clear direction closest to the target
+        """Look around in the directions listed in ANGLES and return the free
+        direction closest to the target, or None if every direction is blocked."""
+        want, best, err = bearing(self.x, self.y, tx, ty), None, None   # want = direction to target
+        self.scan = []                       # remembered so the GUI can draw the scan rays
+        for a in ANGLES:
+            h = (self.heading + a) % 360
+            self.scan.append(h)
+            # Clear = free distance greater than SAFE + 10 cm. Among clear
+            # directions keep the one with the smallest angle to the target.
+            if self.sense(h) > SAFE + 10 and (err is None or abs(diff(want, h)) < err):
+                best, err = h, abs(diff(want, h))
+        return best
+
+    def move(self):
+        """Move one STEP forward along the current heading, staying inside the arena."""
+        rad = math.radians(self.heading)
+        self.x = min(max(self.x + STEP * math.cos(rad), R), W - R)
+        self.y = min(max(self.y + STEP * math.sin(rad), R), W - R)
+
+    # ---- one control step: sense -> decide -> act ----
+    def step(self):
+        """Run one iteration of the control loop."""
+        if self.done:                        # attempt already finished
+            return
+        self.ticks += 1
+        if self.time >= LIMIT:               # out of time
+            self.done, self.status = True, "Time out"
+            return
+        if dist(GOAL[0] - self.x, GOAL[1] - self.y) <= 8:   # within 8 cm of the goal = success
+            self.done = self.reached = True
+            self.status = "Goal reached"
+            return
+        # Advance to the next waypoint(s) once within 10 cm of the current one
+        while (self.use_wp and self.wp < len(self.wps)
+               and dist(self.wps[self.wp][0] - self.x, self.wps[self.wp][1] - self.y) <= 10):
+            self.wp += 1
+        tx, ty = self.target()
+        self.status, self.scan = "Running", []
+        if self.detour > 0:                  # still dodging: keep current heading
+            self.detour -= 1
+        else:                                # otherwise face the target
+            self.heading = (self.heading + diff(bearing(self.x, self.y, tx, ty), self.heading)) % 360
+        # SENSE: free distance straight ahead
+        self.ahead = self.sense(self.heading)
+        # DECIDE + ACT: drive on if the path is safe (or the target is nearer than any obstacle)
+        if self.ahead > SAFE or self.ahead > dist(tx - self.x, ty - self.y):
+            self.move()
+        else:
+            # Something is in the way: scan for a clear direction
+            h = self.clear_heading(tx, ty)
+            if h is None:                    # nowhere to go: wait (time keeps running)
+                self.status = "Blocked - waiting"
+                return
+            # Take the new heading and keep it for 10 steps so the robot really
+            # gets past the obstacle instead of turning back at once
+            self.heading, self.detour = h, 10
+            self.move()
+            self.status = "Avoiding obstacle"
+        # Collision check (true geometry, not the noisy sensor): robot circle overlaps an obstacle circle
+        hit = any(dist(self.x - a, self.y - b) < r + R for a, b, r in self.obs)
+        self.hits += hit and not self.touching   # count only the moment contact begins
+        self.touching = hit
+        self.trail.append((self.x, self.y))
+
+    def score(self):                         # (goal, collisions, time, position, total)
+        """Score of the finished attempt (out of 95). Nothing is awarded if the goal was not reached."""
+        if not self.reached:
+            return 0, 0, 0, 0, 0
+        # Full time marks up to 1.3x the ideal time, zero from 3x the ideal time,
+        # and a linear drop in between.
+        good, slow = self.ideal * 1.3, self.ideal * 3.0
+        t = 15 if self.time <= good else 0 if self.time >= slow else round(15 * (slow - self.time) / (slow - good))
+        c = max(0, 30 - 10 * self.hits)      # 30 marks for no hits, minus 10 per hit
+        return 40, c, t, 10, 40 + c + t + 10  # goal 40 + collisions + time + final position 10
+
+
+class App:
+    """The tkinter user interface. It owns a Sim, draws it, handles the buttons
+    and sliders, and keeps track of attempts and scores."""
+
+    def __init__(self, root):
+        self.root, self.sim, self.running = root, Sim(), False
+        # attempt number, list of result lines, best score so far, has this attempt been recorded?
+        self.attempt, self.results, self.best, self.recorded = 1, [], 0, False
+        root.title("Lab 6 Mini Task: Obstacle Course")
+        root.resizable(False, False)
+        # Drawing area: one cm = S pixels
+        self.cv = tk.Canvas(root, width=int(W * S), height=int(W * S), bg="white",
+                            highlightthickness=1, highlightbackground="black")
+        self.cv.grid(row=0, column=0, padx=8, pady=8)
+        p = ttk.Frame(root)                  # control panel on the right
+        p.grid(row=0, column=1, sticky="n", padx=(0, 10), pady=8)
+
+        # --- course selection drop-down ---
+        ttk.Label(p, text="Course:", font=("Arial", 10, "bold")).pack(anchor="w")
+        self.course = tk.StringVar(value="1. Slalom")
+        box = ttk.Combobox(p, textvariable=self.course, state="readonly", values=list(COURSES), width=22)
+        box.pack(pady=2)
+        box.bind("<<ComboboxSelected>>", lambda e: self.change_course())
+        # --- display/behaviour options ---
+        self.wp_var, self.beam = tk.BooleanVar(value=True), tk.BooleanVar(value=True)
+        ttk.Checkbutton(p, text="Follow waypoints", variable=self.wp_var, command=self.toggle_wp).pack(anchor="w", pady=2)
+        ttk.Checkbutton(p, text="Show sensor beam", variable=self.beam).pack(anchor="w")
+        ttk.Separator(p).pack(fill="x", pady=6)
+        # --- buttons ---
+        self.run_btn = ttk.Button(p, text="Start attempt", width=24, command=self.toggle_run)
+        self.run_btn.pack(pady=2)
+        for text, cmd in (("Retry this attempt", self.retry), ("Next attempt", self.next_attempt),
+                          ("Reset all attempts", self.reset_all)):
+            ttk.Button(p, text=text, width=24, command=cmd).pack(pady=2)
+        # --- sliders: speed = simulation steps per frame, noise = sensor error in cm ---
+        self.speed, self.noise = tk.DoubleVar(value=2), tk.DoubleVar(value=1)
+        for label, var, hi, lo in (("Speed", self.speed, 8, 1), ("Sensor noise (cm)", self.noise, 8, 0)):
+            ttk.Label(p, text=label).pack(anchor="w", pady=(6, 0))
+            ttk.Scale(p, from_=lo, to=hi, variable=var, length=170).pack(anchor="w")
+        # --- live status text and scoreboard ---
+        self.info, self.board = tk.StringVar(), tk.StringVar()
+        for var, size in ((self.info, 10), (self.board, 9)):
+            ttk.Separator(p).pack(fill="x", pady=6)
+            ttk.Label(p, textvariable=var, font=("Courier New", size), justify="left").pack(anchor="w")
+        self.tick()                          # start the animation loop
+
+    # ---- buttons ----
+    def toggle_run(self):
+        """Start / Pause / Resume button (does nothing once the attempt is finished)."""
+        if not self.sim.done:
+            self.running = not self.running
+            self.run_btn.config(text="Pause" if self.running else "Resume")
+
+    def retry(self):
+        """Restart the current attempt from the start point."""
+        self.sim.reset()
+        self.running = self.recorded = False
+        self.run_btn.config(text="Start attempt")
+
+    def next_attempt(self):
+        """Move to the next attempt (only after the current one has finished, up to TRIES)."""
+        if self.attempt < TRIES and self.sim.done:
+            self.attempt += 1
+            self.retry()
+
+    def reset_all(self):
+        """Forget all attempts and scores and start again at attempt 1."""
+        self.attempt, self.results, self.best = 1, [], 0
+        self.retry()
+
+    def change_course(self):
+        """Load the selected course (a random one if the course entry is None)."""
+        self.sim.load(COURSES[self.course.get()] or random_course())
+        self.reset_all()
+
+    def toggle_wp(self):
+        """Turn waypoint following on/off and restart the attempt."""
+        self.sim.use_wp = self.wp_var.get()
+        self.retry()
+
+    # ---- drawing (world cm -> screen pixels) ----
+    def px(self, x, y):
+        """Convert world coordinates (cm, Y up) to canvas pixels (Y down)."""
+        return x * S, (W - y) * S
+
+    def circle(self, x, y, r, **kw):
+        """Draw a circle given its centre and radius in world cm."""
+        (x1, y1), (x2, y2) = self.px(x - r, y + r), self.px(x + r, y - r)
+        self.cv.create_oval(x1, y1, x2, y2, **kw)
+
+    def line(self, pts, **kw):
+        """Draw a connected line through a list of (x, y) world points."""
+        self.cv.create_line(*[c for p in pts for c in self.px(*p)], **kw)
+
+    def text(self, x, y, t, dx=0, dy=0, **kw):
+        """Draw text at a world point, shifted by (dx, dy) pixels."""
+        px, py = self.px(x, y)
+        self.cv.create_text(px + dx, py + dy, text=t, **kw)
+
+    def draw(self):
+        """Redraw the whole scene and update the text panels."""
+        s = self.sim
+        self.cv.delete("all")                # clear the previous frame
+        # Grid lines and axis labels every 25 cm
+        for v in range(0, W + 1, 25):
+            self.line([(v, 0), (v, W)], fill="#e3e3e3")
+            self.line([(0, v), (W, v)], fill="#e3e3e3")
+            if v:
+                self.text(v, 0, str(v), dy=-8, fill="#888", font=("Arial", 8))
+                self.text(0, v, str(v), dx=10, fill="#888", font=("Arial", 8))
+        # Obstacles
+        for x, y, r in s.obs:
+            self.circle(x, y, r, fill="#333", outline="black")
+        # Waypoints: purple while still ahead, grey once passed
+        if s.use_wp:
+            for i, (x, y) in enumerate(s.wps):
+                col = "#999" if i < s.wp else "#7b3fb5"
+                self.circle(x, y, 3, fill=col, outline="")
+                self.text(x, y, f"W{i + 1}", dx=10, dy=-8, fill=col, font=("Arial", 8, "bold"))
+        # Start (green) and goal (red, dashed circle = 8 cm success radius)
+        self.circle(*START, 4, fill="#2e9e44", outline="")
+        self.text(*START, "Start", dx=16, dy=12, fill="#2e9e44", font=("Arial", 9, "bold"))
+        self.circle(*GOAL, 8, outline="red", dash=(4, 3))
+        self.circle(*GOAL, 3, fill="red", outline="")
+        self.text(*GOAL, "Goal", dy=-18, fill="red", font=("Arial", 9, "bold"))
+        # Path travelled so far
+        if len(s.trail) > 1:
+            self.line(s.trail, fill="#2a6fdb", width=2)
+
+        def ray(h, length, **kw):            # helper: line from the robot in direction h
+            r = math.radians(h)
+            self.line([(s.x, s.y), (s.x + length * math.cos(r), s.y + length * math.sin(r))], **kw)
+        # Sensor beams: dotted lines for the scan directions, solid orange for the forward reading
+        if self.beam.get() and not s.done:
+            for h in s.scan:
+                ray(h, 30, fill="#f0b070", dash=(2, 3))
+            ray(s.heading, min(s.ahead, 60), fill="#e67e00", width=2)
+        # Robot: blue normally, red while touching an obstacle; black arrow shows its heading
+        self.circle(s.x, s.y, R, fill="#d62728" if s.touching else "#1f77b4", outline="black")
+        ray(s.heading, 12, fill="black", width=2, arrow=tk.LAST)
+
+        # Status panel: current waypoint shown as "n/total", or "off" if waypoints are disabled
+        wp = f"{min(s.wp + 1, len(s.wps))}/{len(s.wps)}" if s.use_wp and s.wps else "off"
+        self.info.set(f"Attempt : {self.attempt} of {TRIES}\nStatus  : {s.status}\n"
+                      f"Time    : {s.time:5.1f} s (limit {LIMIT:.0f})\nx       : {s.x:6.1f} cm\n"
+                      f"y       : {s.y:6.1f} cm\nHeading : {s.heading:6.1f} deg\n"
+                      f"Ahead   : {s.ahead:6.1f} cm\nTo goal : {dist(GOAL[0] - s.x, GOAL[1] - s.y):6.1f} cm\n"
+                      f"Waypoint: {wp}\nHits    : {s.hits}")
+        # Scoreboard
+        lines = ["SCORES (best attempt counts)"] + (self.results or ["(no attempts finished yet)"])
+        if self.results:
+            lines.append(f"Best: {self.best}/95  (+5 code marks)")
+        self.board.set("\n".join(lines))
+
+    def record(self):                        # store the result when an attempt ends
+        """Save the score of the finished attempt and update the best score."""
+        s, total = self.sim, self.sim.score()[4]
+        self.best = max(self.best, total)
+        # Successful attempt: show score, hits, time and final position.
+        # Failed attempt: show 0 and the reason (e.g. "Time out").
+        self.results.append(f"#{self.attempt}: {total:2d}/95  hits {s.hits}  {s.time:.1f}s\n"
+                            f"    final pos ({s.x:.0f}, {s.y:.0f})" if s.reached
+                            else f"#{self.attempt}:  0/95  {s.status}")
+        self.recorded, self.running = True, False
+        self.run_btn.config(text="Attempt finished")
+
+    def tick(self):
+        """Animation loop: runs every 30 ms. Steps the simulation, records the
+        result if the attempt just ended, draws, then schedules itself again."""
+        self.sim.noise = self.noise.get()    # pass the slider value to the simulation
+        if self.running:
+            for _ in range(round(self.speed.get())):     # "Speed" = simulation steps per frame
+                self.sim.step()
+            if self.sim.done and not self.recorded:
+                self.record()
+        self.draw()
+        self.root.after(30, self.tick)
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
